@@ -28,6 +28,7 @@ export interface SphereRing2DProps {
   coherence?: number;
   size?: number;
   reducedMotion?: boolean;
+  labelled?: boolean;
 }
 
 export function SphereRing2D({
@@ -36,6 +37,7 @@ export function SphereRing2D({
   coherence = 0,
   size = 320,
   reducedMotion = false,
+  labelled = false,
 }: SphereRing2DProps) {
   const cx = size / 2;
   const cy = size / 2;
@@ -59,7 +61,7 @@ export function SphereRing2D({
       viewBox={`0 0 ${size} ${size}`}
       role="img"
       aria-label="Anillo de las diez esferas del consejo SYNTHIA"
-      style={{ display: 'block', overflow: 'visible' }}
+      style={{ display: 'block', maxWidth:'92vw', overflow: 'visible' }}
     >
       <title>Anillo de las diez esferas del consejo SYNTHIA</title>
 
@@ -137,17 +139,26 @@ export function SphereRing2D({
           : undefined;
 
         return (
+          <g key={id}>
+          <radialGradient id={'orb-'+id} cx="35%" cy="25%" r="80%">
+            <stop stopColor={color} />
+            <stop offset="0.65" stopColor={color} stopOpacity=".55"/>
+            <stop offset="1" stopColor={color} stopOpacity=".19"/>
+          </radialGradient>
           <circle
-            key={id}
             cx={x}
             cy={y}
             r={dotR}
-            fill={color}
+            fill={'url(#orb-'+id+')'}
+            stroke={color}
+            strokeWidth={isSpeaking ? 2 : 0.8}
             opacity={opacity}
             filter={filterAttr}
           >
-            <title>{info.displayName} — {info.role}</title>
+            <title>{info.displayName + " — " + info.role}</title>
           </circle>
+          {labelled && <text x={x} y={y+dotR+13} textAnchor="middle" fill="#c7cbd6" fontSize="10">{info.displayName.replace('™','')}</text>}
+          </g>
         );
       })}
     </svg>

@@ -10,7 +10,8 @@ function SignInContent() {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const callbackUrl = searchParams.get('callbackUrl') || '/';
+  const target = searchParams.get('callbackUrl') || '/';
+  const callbackUrl = /^\/(?![\/\\])/.test(target) ? target : '/';
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

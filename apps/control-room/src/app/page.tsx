@@ -4,14 +4,14 @@ import { cookies } from 'next/headers';
 
 /**
  * Root route — session + first-run gate.
- * No session → /landing (public page).
+ * No session → /auth/signin (public page).
  * Session + no synthia_seen cookie → /bienvenida (first-run).
- * Session + cookie → /dashboard.
+ * Session + cookie → /spheres.
  */
 export default async function Home() {
   const session = await auth();
-  if (!session) redirect('/landing');
+  if (!session) redirect('/auth/signin');
   const store = await cookies();
   const seen = store.get('synthia_seen');
-  redirect(seen?.value ? '/dashboard' : '/bienvenida');
+  redirect(seen?.value ? '/spheres' : '/bienvenida');
 }

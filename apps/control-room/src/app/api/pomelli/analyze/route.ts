@@ -1,15 +1,17 @@
+import { requireAdmin, toErrorResponse } from '@/lib/auth/guards';
 /**
  * /api/pomelli/analyze
  * POST { url: string }
  *
  * Proxy to Open-Pomelli Python service (localhost:8811 when running locally).
- * Falls back to a structured mock if the service is not running.
+ * Reports provider outages explicitly.
  */
 import { NextRequest, NextResponse } from "next/server";
 
 const POMELLI_BASE = process.env.POMELLI_API_URL ?? "http://localhost:8811";
 
 export async function POST(req: NextRequest) {
+  try { await requireAdmin(); } catch (e) { return toErrorResponse(e); }
   let body: { url?: string };
   try {
     body = await req.json() as { url?: string };
@@ -52,33 +54,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(data);
     }
   } catch {
-    // Service not running — fall through to mock
+    // Do not invent a campaign for an unavailable provider.
   }
-
-  // Structured mock response (shown in demo/dev when Pomelli is offline)
-  const hostname = new URL(url).hostname.replace("www.", "");
-  const company = hostname.split(".")[0];
-  const capitalized = company.charAt(0).toUpperCase() + company.slice(1);
-
-  return NextResponse.json({
-    url,
-    companyName: capitalized,
-    industry: "Detectando vía análisis visual...",
-    colors: ["#1a1208", "#f5d78c", "#f5efe4", "#2e2210"],
-    tone: "Profesional, aspiracional, orientado a resultados",
-    targetAudience: "Empresarias 30-50 años con negocio establecido en LATAM/USA",
-    keyMessages: [
-      "Automatización sin esfuerzo técnico",
-      "ROI medible en 90 días",
-      "Soporte humano + IA 24/7",
-    ],
-    campaignAngles: [
-      "Caso estudio: antes/después de implementar IA en este negocio",
-      "Testimonio del fundador/a sobre tiempo recuperado",
-      "Desglose ROI: costo de Synthia vs. costo de empleado adicional",
-      "Demostración en vivo: lo que hace Synthia™ en 1 hora",
-    ],
-    platforms: ["LinkedIn", "Instagram", "Email"],
-    _mock: true,
-  });
+  return NextResponse.json({error: 'Analysis unavailable'}, {status: 503});
 }

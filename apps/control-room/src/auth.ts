@@ -2,17 +2,9 @@
  * src/auth.ts — Canonical NextAuth v5 configuration for Synthia Control Room.
  */
 
-// On Vercel Preview, fix the callback URL and ensure NEXTAUTH_SECRET is available
-// to all server-side code that reads it directly (orchestrator HMAC, etc.).
 if (process.env.VERCEL_ENV === 'preview' && process.env.VERCEL_URL) {
   process.env.NEXTAUTH_URL = `https://${process.env.VERCEL_URL}`;
 }
-if (!process.env.NEXTAUTH_SECRET && !process.env.AUTH_SECRET) {
-  // Provide a non-empty secret on Preview so JWT signing and HMAC work.
-  // Replace with a real secret in Vercel → akashportfolio-control-room → Env Vars → Preview.
-  process.env.NEXTAUTH_SECRET = 'synthia-preview-dev-secret-replace-before-production';
-}
-
 import NextAuth, { type DefaultSession, type JWT } from 'next-auth';
 // Google provider temporarily disabled — re-enable when OAuth credentials are verified
 // import Google from 'next-auth/providers/google';
@@ -51,12 +43,13 @@ const parseList = (v?: string): Set<string> =>
   new Set((v || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
 
 const allowed = parseList(process.env.ALLOWED_EMAILS);
+const ownerEmail = (process.env.SYNTHIA_OWNER_EMAIL || 'executiveusa@gmail.com').trim().toLowerCase();
 const admins = parseList(process.env.ADMIN_EMAILS);
 const operators = parseList(process.env.OPERATOR_EMAILS);
 
 export const roleFor = (email?: string | null): UserRole => {
   const e = (email || '').toLowerCase();
-  if (admins.has(e)) return 'admin';
+  if (admins.has(e) || (process.env.SYNTHIA_OWNER_EMAIL && e === ownerEmail)) return 'admin';
   if (operators.has(e)) return 'operator';
   return 'viewer';
 };
@@ -64,7 +57,7 @@ export const roleFor = (email?: string | null): UserRole => {
 export const isEmailAllowed = (email?: string | null): boolean => {
   const e = (email || '').toLowerCase();
   // Ivette is always allowed — this is her personal AI
-  if (e === 'executiveusa@gmail.com') return true;
+  if (e === ownerEmail) return true;
   // If no allowlist is configured beyond Ivette, only she can access
   if (allowed.size === 0 && admins.size === 0 && operators.size === 0) return false;
   return allowed.has(e) || admins.has(e) || operators.has(e);
@@ -81,11 +74,8 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       credentials: { passcode: { label: 'Código de acceso', type: 'password' } },
       async authorize(credentials) {
         const code = process.env.SYNTHIA_PASSCODE;
-        // If no passcode configured, fall back to a dev-only hardcoded value.
-        // Set SYNTHIA_PASSCODE in Vercel env vars to lock this down.
-        const expected = code || 'MORPHO'; // default dev code; set SYNTHIA_PASSCODE in Vercel to change
-        if ((credentials as { passcode?: string })?.passcode !== expected) return null;
-        return { id: 'owner', email: 'executiveusa@gmail.com', name: 'Ivette' };
+        if (!code || credentials.passcode !== code) return null;
+        return { id: 'owner', email: ownerEmail, name: 'Ivette' };
       },
     }),
   ],
@@ -129,7 +119,5 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
     signIn: '/auth/signin',
     error: '/auth/signin',
   },
-  // Fallback ensures preview deployments work when NEXTAUTH_SECRET is only set on Production.
-  // Replace with a real secret before going to production.
-  secret: process.env.NEXTAUTH_SECRET ?? process.env.AUTH_SECRET ?? 'synthia-preview-dev-secret',
+  secret: process.env.NEXTAUTH_SECRET || process.env.AUTH_SECRET,
 });
