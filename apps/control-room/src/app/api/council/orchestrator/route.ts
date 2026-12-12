@@ -13,8 +13,7 @@
  *   POST initiatedBy='bienvenida'  → requireUser (any signed-in operator)
  *                                    agentIds forced ⊆ ['synthia','alex','cazadora']
  *   POST all other                 → requireAdmin
- *   GET  meetingId registered as bienvenida → requireUser
- *   GET  all other                           → requireAdmin
+ *   GET restricted to the authenticated meeting owner.
  *
  * Voice integration (RUN-001 N3):
  *   sphere.signal events with a transcript trigger speakTurn(), which opens
@@ -24,8 +23,8 @@
  *   voice.words / voice.done / voice.fallback ARE buffered for late subscribers.
  */
 
-import { createHmac } from 'node:crypto';
-import { NextRequest, NextResponse } from 'next/server';
+import { readSession, sessions } from '@/lib/council/sessions';
+import { after, NextRequest, NextResponse } from 'next/server';
 import {
   runCouncilMeeting,
   DEFAULT_BOARD_IDS,
@@ -46,48 +45,13 @@ import {
   closeMeeting,
 } from '@/lib/council/registry';
 
-// ── HMAC token helpers ─────────────────────────────────────────────────────
-// Signed token for cross-instance SSE auth (bienvenida flow).
-// POST returns the token; GET verifies it without relying on module-level Set.
-
-/** Returns the HMAC secret, or throws if neither env var is set. */
-function HMAC_SECRET(): string {
-  const s = process.env.NEXTAUTH_SECRET ?? process.env.CRON_SECRET;
-  if (!s) throw new Error('server misconfigured');
-  return s;
-}
-
-function signMeetingToken(meetingId: string): string {
-  try {
-    return createHmac('sha256', HMAC_SECRET())
-      .update(meetingId)
-      .digest('hex');
-  } catch {
-    throw new Error('server misconfigured');
-  }
-}
-
-function verifyMeetingToken(meetingId: string, token: string): boolean {
-  // May throw if HMAC_SECRET is not configured — caller must handle
-  const expected = signMeetingToken(meetingId);
-  // Constant-time comparison to prevent timing attacks
-  if (expected.length !== token.length) return false;
-  let diff = 0;
-  for (let i = 0; i < expected.length; i++) {
-    diff |= expected.charCodeAt(i) ^ token.charCodeAt(i);
-  }
-  return diff === 0;
-}
+export const maxDuration = 300;
 
 // ── Spend-keyword detection ────────────────────────────────────────────────
 // Only real spend/commit phrases: currency amounts or explicit action verbs.
 const SPEND_PATTERN =
   /(\$\s?\d|\b\d[\d.,]*\s?(mxn|usd|eur|pesos|dólares|euros)\b|\b(pagar|comprar|invertir|firmar contrato|contratar a|transferir)\b)/i;
 
-// ── Bienvenida meeting tracking ────────────────────────────────────────────
-// Tracks meetingIds that were started via the bienvenida first-run flow so the
-// GET SSE endpoint can allow requireUser (rather than requireAdmin) for those.
-const bienvenidaMeetings = new Set<string>();
 const BIENVENIDA_AGENTS: SphereAgentId[] = ['synthia', 'alex', 'cazadora'];
 
 // ── Input sanitization ─────────────────────────────────────────────────────
@@ -134,21 +98,26 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
   }
 
-  const isBienvenida = body.initiatedBy === 'bienvenida';
-
-  // Auth: bienvenida → any signed-in operator; all other → admin only
-  if (isBienvenida) {
-    try { await requireUser(); } catch (e) { return toErrorResponse(e); }
-  } else {
-    try { await requireAdmin(); } catch (e) { return toErrorResponse(e); }
+  if (!body || typeof (body.brief?.situation ?? body.topic) !== 'string' ||
+      (body.agentIds !== undefined && !Array.isArray(body.agentIds)) ||
+      (body.brief && (['stakes','constraints','context_docs'].some(key =>
+        typeof (body.brief?.[key as keyof CouncilBrief] ?? '') !== 'string') ||
+        (body.brief.key_questions !== undefined && (!Array.isArray(body.brief.key_questions) ||
+          !body.brief.key_questions.every(q => typeof q === 'string')))))) {
+    return NextResponse.json({error:'Invalid brief'}, {status:400});
   }
+  const isBienvenida = body.initiatedBy === 'bienvenida';
+  let session;
+  try { session = isBienvenida ? await requireUser() : await requireAdmin(); }
+  catch (e) { return toErrorResponse(e); }
+  const owner = session.user.email!.toLowerCase();
 
   // ── Build CouncilBrief from input ──────────────────────────────────────────
   let rawBrief: CouncilBrief;
 
-  if (body.brief?.situation) {
+  if (body.brief?.situation?.trim()) {
     rawBrief = {
-      id:            body.brief.id ?? crypto.randomUUID(),
+      id:            crypto.randomUUID(),
       situation:     body.brief.situation,
       stakes:        body.brief.stakes ?? '',
       constraints:   body.brief.constraints ?? 'Sin restricciones definidas',
@@ -157,7 +126,7 @@ export async function POST(req: NextRequest) {
       initiatedBy:   body.brief.initiatedBy ?? body.initiatedBy ?? 'user',
       requestedAt:   body.brief.requestedAt ?? new Date().toISOString(),
     };
-  } else if (body.topic) {
+  } else if (typeof body.topic === 'string' && body.topic.trim()) {
     rawBrief = {
       id:            crypto.randomUUID(),
       situation:     body.topic,
@@ -189,18 +158,18 @@ export async function POST(req: NextRequest) {
       (id): id is SphereAgentId => BIENVENIDA_AGENTS.includes(id as SphereAgentId),
     );
     if (boardIds.length === 0) boardIds = [...BIENVENIDA_AGENTS];
-    // Register this meeting as a bienvenida meeting (fast-path for same-instance GET)
-    bienvenidaMeetings.add(brief.id);
-    // Auto-clean after 2 h to avoid unbounded growth
-    setTimeout(() => bienvenidaMeetings.delete(brief.id), 2 * 60 * 60 * 1000);
   } else {
-    boardIds = (body.agentIds ?? DEFAULT_BOARD_IDS).filter(
-      (id): id is SphereAgentId => id !== 'synthia' && id !== 'la-vigilante',
-    );
+    boardIds = DEFAULT_BOARD_IDS.filter(id => !body.agentIds || body.agentIds.includes(id));
   }
-
-  // Emit meeting.begin + node.spawn after a tick so SSE clients can connect first
-  setTimeout(() => {
+  boardIds = [...new Set(boardIds)];
+  if (!boardIds.length || !brief.situation.trim()) return NextResponse.json({error:'Invalid council'}, {status:400});
+  try {
+    const {error} = await sessions().insert({id: brief.id, owner_email: owner, topic: brief.situation});
+    if (error) throw error;
+  } catch {
+    return NextResponse.json({error:'Meeting storage unavailable'}, {status:503});
+  }
+  after(async () => {
     const beginT = Date.now();
     registerMeeting(brief.id, brief.situation.slice(0, 120), boardIds, beginT);
     emitEvent(brief.id, {
@@ -223,17 +192,15 @@ export async function POST(req: NextRequest) {
         seatId: idx,
       } satisfies CouncilEvent);
     });
-  }, 50);
-
-  // Fire-and-forget the 3-stage council meeting
-  runCouncilMeeting(brief, {
+    await runCouncilMeeting(brief, {
     boardIds,
-    constraints: DEFAULT_CONSTRAINTS,
+    constraints: {...DEFAULT_CONSTRAINTS, maxDurationMs: 240000},
     onEvent: ({ stage, sphereId, data }) =>
       mapToCouncilEvent(brief.id, stage, sphereId, data, meetingLang, voiceEnabled),
   })
-    .then(memo => {
-      const decisions = memo.nextActions.map(a => `${a.owner}: ${a.action}`);
+    .then(async memo => {
+      const decisions = [memo.recommendation, ...memo.nextActions.map(a => a.owner + ': ' + a.action)].filter(Boolean);
+      if (!decisions.length) throw new Error('Empty synthesis');
       const acceptVotes = memo.boardStances?.filter((s: { vote: string }) => s.vote === 'accept').length ?? 0;
       const total = Math.max(memo.boardStances?.length ?? 1, 1);
       const coherence = acceptVotes / total;
@@ -261,12 +228,11 @@ export async function POST(req: NextRequest) {
 
       // ── EMIT approval.required BEFORE meeting.end ───────────────────────────
       // Emit synchronously so it is buffered before the meeting.end closes the stream.
-      // Use brief.id as approvalId if DB row id is not yet known.
+      // Review is stored on the owner-scoped meeting.
       if (needsApproval) {
         const reason = memoConfidence < 0.85
           ? `El consejo alcanzó confianza ${Math.round(memoConfidence * 100)}% (umbral 85%); el operador debe revisar antes de ejecutar.`
           : `Una o más decisiones implican una acción de gasto o compromiso que requiere autorización del operador.`;
-        const riskLevel: 'high' | 'medium' = spendMatched ? 'high' : 'medium';
         const t = Date.now();
 
         // Emit approval.required and sphere.signal synchronously (before meeting.end)
@@ -274,7 +240,7 @@ export async function POST(req: NextRequest) {
           t,
           type: 'approval.required',
           meetingId: brief.id,
-          id: brief.id, // use meetingId until DB row is confirmed
+          id: brief.id,
           reason,
           agentId: 'la-vigilante',
         });
@@ -290,31 +256,14 @@ export async function POST(req: NextRequest) {
           transcript: reason,
         } satisfies CouncilEvent);
 
-        // Best-effort: insert approvals row asynchronously (never blocks the event)
-        import('@/lib/supabase-client')
-          .then(({ supabaseAdmin }) =>
-            supabaseAdmin
-              .from('approvals')
-              .insert({
-                workflow_id:   brief.id,
-                risk_level:    riskLevel,
-                status:        'pending',
-                requested_by:  'la-vigilante',
-                requested_at:  new Date().toISOString(),
-                metadata:      { meetingId: brief.id, confidence: memoConfidence, decisions },
-              })
-              .select('id')
-              .single(),
-          )
-          .then(({ error }) => {
-            if (error) console.warn('[orchestrator] approval insert skipped:', error.message);
-          })
-          .catch((err: unknown) => {
-            console.warn('[orchestrator] approval insert failed:', err);
-          });
       }
 
       // ── Close meeting and emit meeting.end ────────────────────────────────
+      const {error} = await sessions().update({
+        status:'ready', decisions, coherence, approval_required: needsApproval,
+        closed_at: new Date().toISOString(),
+      }).eq('id', brief.id).eq('owner_email', owner).select('id').single();
+      if (error) throw error;
       closeMeeting(brief.id, coherence, decisions);
       emitEvent(brief.id, {
         t: Date.now(),
@@ -324,59 +273,17 @@ export async function POST(req: NextRequest) {
         decisions,
       } satisfies CouncilEvent);
 
-      // Best-effort: persist memo as a synthia_asset so /library can list it.
-      import('@/lib/supabase-client')
-        .then(({ supabaseAdmin }) => {
-          const descriptionLines: string[] = [
-            ...decisions.map((d: string) => `- ${d}`),
-            '',
-            `Coherencia del consejo: ${Math.round(coherence * 100)}%`,
-          ];
-          return supabaseAdmin
-            .from('synthia_assets')
-            .insert({
-              thread_id: brief.id,
-              type: 'memo',
-              title: brief.situation.slice(0, 80),
-              url: `/api/council/memo?briefId=${brief.id}`,
-              description: descriptionLines.join('\n'),
-            });
-        })
-        .then(({ error }) => {
-          if (error) console.warn('[orchestrator] memo→asset insert skipped:', error.message);
-        })
-        .catch((err: unknown) => {
-          console.warn('[orchestrator] memo→asset failed:', err);
-        });
     })
-    .catch(err => {
-      console.error(`[orchestrator] Meeting ${brief.id} crashed:`, err);
-      closeMeeting(brief.id, undefined, [`ERROR: ${String(err).slice(0, 200)}`]);
-      emitEvent(brief.id, {
-        t: Date.now(),
-        type: 'meeting.end',
-        meetingId: brief.id,
-        artifactRef: '',
-        decisions: [`ERROR: ${String(err).slice(0, 200)}`],
-      } satisfies CouncilEvent);
+    .catch(async () => {
+      closeMeeting(brief.id, undefined, []);
+      emitEvent(brief.id, {t:Date.now(), type:'meeting.end', meetingId:brief.id,
+        artifactRef:'', decisions:[]} satisfies CouncilEvent);
+      const {error} = await sessions().update({status:'failed', closed_at:new Date().toISOString()})
+        .eq('id',brief.id).eq('owner_email',owner).eq('status','running');
+      if (error) console.error('[council] Could not persist failure');
     });
-
-  const responseBody: Record<string, unknown> = {
-    meetingId:  brief.id,
-    briefId:    brief.id,
-    status:     'started',
-    agentCount: boardIds.length,
-  };
-  // Bienvenida meetings get a signed token so the GET SSE endpoint can verify
-  // cross-instance (token replaces reliance on module-level Set alone).
-  if (isBienvenida) {
-    try {
-      responseBody.token = signMeetingToken(brief.id);
-    } catch {
-      return NextResponse.json({ error: 'server misconfigured' }, { status: 500 });
-    }
-  }
-  return NextResponse.json(responseBody);
+  });
+  return NextResponse.json({meetingId:brief.id, briefId:brief.id, status:'started', agentCount:boardIds.length});
 }
 
 // ---------------------------------------------------------------------------
@@ -395,22 +302,14 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  // Auth: bienvenida meetings allow any signed-in user; others require admin.
-  // Fast-path: same-instance module-level Set. Cross-instance: verify HMAC token.
-  const suppliedToken = req.nextUrl.searchParams.get('token');
-  let isBienvenidaGet = bienvenidaMeetings.has(meetingId);
-  if (!isBienvenidaGet && suppliedToken !== null) {
-    try {
-      isBienvenidaGet = verifyMeetingToken(meetingId, suppliedToken);
-    } catch {
-      return NextResponse.json({ error: 'server misconfigured' }, { status: 500 });
-    }
-  }
-
-  if (isBienvenidaGet) {
-    try { await requireUser(); } catch (e) { return toErrorResponse(e); }
-  } else {
-    try { await requireAdmin(); } catch (e) { return toErrorResponse(e); }
+  let session;
+  try { session = await requireUser(); } catch (e) { return toErrorResponse(e); }
+  try {
+    const row = await readSession(session.user.email!, meetingId);
+    if (!row) return NextResponse.json({error:'Not found'}, {status:404});
+    if (row.status !== 'running') return new NextResponse(null, {status:204});
+  } catch {
+    return NextResponse.json({error:'Storage unavailable'}, {status:503});
   }
 
   const encoder = new TextEncoder();

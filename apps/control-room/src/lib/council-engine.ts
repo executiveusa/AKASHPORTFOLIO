@@ -8,7 +8,6 @@
  *   Stage 3 — Synthesis: SYNTHIA (Chairman) creates the final Memo
  *
  * Additional runtime:
- *   - Agent Zero bridge: dispatcher for execution tasks (Docker + ByteRover)
  *   - Pauli-Hermes bridge: research/enrichment specialist board member
  *   - LiteLLM gateway: provider-agnostic LLM routing with budget guard
  *   - Sphere expertise: persistent scratchpad per agent (expertise.json in Supabase)
@@ -29,83 +28,6 @@
 import { callLLM, type LLMMessage, type LLMResult } from './litellm-gateway';
 import { supabaseAdmin } from './supabase-client';
 import type { SphereAgentId } from '@/shared/council-events';
-
-// ─── Sphere tool definitions ──────────────────────────────────────────────────
-
-const CREATE_TASK_TOOL = {
-  name: 'create_task',
-  description: 'Create a new task/card in the project backlog when you identify concrete work that must be done.',
-  input_schema: {
-    type: 'object' as const,
-    properties: {
-      title: { type: 'string', description: 'Short task title (action verb + outcome)' },
-      priority: { type: 'string', enum: ['low', 'medium', 'high', 'critical'], description: 'Task urgency' },
-      description: { type: 'string', description: 'What needs to happen and why (optional)' },
-    },
-    required: ['title', 'priority'],
-  },
-};
-
-const LOG_ISSUE_TOOL = {
-  name: 'log_issue',
-  description: 'Log a project risk, blocker, or issue when you identify a specific threat to delivery.',
-  input_schema: {
-    type: 'object' as const,
-    properties: {
-      title: { type: 'string', description: 'What is the risk or problem' },
-      severity: { type: 'string', enum: ['low', 'medium', 'high', 'critical'], description: 'Impact severity' },
-      mitigation: { type: 'string', description: 'Suggested mitigation step (optional)' },
-    },
-    required: ['title', 'severity'],
-  },
-};
-
-type SphereTool = typeof CREATE_TASK_TOOL | typeof LOG_ISSUE_TOOL;
-const SPHERE_TOOLS: Partial<Record<SphereAgentId, SphereTool[]>> = {
-  cazadora: [CREATE_TASK_TOOL, LOG_ISSUE_TOOL],
-  forjadora: [CREATE_TASK_TOOL, LOG_ISSUE_TOOL],
-};
-
-async function executeSphereTool(
-  sphereId: SphereAgentId,
-  toolName: string,
-  toolInput: Record<string, unknown>,
-  briefId: string,
-): Promise<string> {
-  try {
-    if (toolName === 'create_task') {
-      const { data, error } = await supabaseAdmin.from('agent_tasks').insert({
-        sphere_id: sphereId,
-        brief_id: briefId,
-        task_type: 'council_action',
-        title: toolInput.title,
-        priority: toolInput.priority ?? 'medium',
-        description: toolInput.description ?? null,
-        status: 'pending',
-        created_at: new Date().toISOString(),
-      }).select('id').single();
-      if (error) return `error: ${error.message}`;
-      return `task created: ${data?.id}`;
-    }
-    if (toolName === 'log_issue') {
-      const { data, error } = await supabaseAdmin.from('agent_tasks').insert({
-        sphere_id: sphereId,
-        brief_id: briefId,
-        task_type: 'issue',
-        title: toolInput.title,
-        priority: toolInput.severity ?? 'medium',
-        description: toolInput.mitigation ?? null,
-        status: 'open',
-        created_at: new Date().toISOString(),
-      }).select('id').single();
-      if (error) return `error: ${error.message}`;
-      return `issue logged: ${data?.id}`;
-    }
-    return 'unknown tool';
-  } catch (err) {
-    return `tool execution failed: ${String(err)}`;
-  }
-}
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -343,61 +265,6 @@ async function loadSphereExpertise(sphereId: SphereAgentId): Promise<string> {
   }
 }
 
-async function saveSphereExpertise(
-  sphereId: SphereAgentId,
-  meeting_id: string,
-  new_insight: string,
-): Promise<void> {
-  try {
-    await supabaseAdmin.from('agent_memory').upsert({
-      sphere_id: sphereId,
-      meeting_id,
-      expertise_text: new_insight,
-      updated_at: new Date().toISOString(),
-    }, { onConflict: 'sphere_id' });
-  } catch {
-    // non-fatal — expertise is an enhancement, not a requirement
-  }
-}
-
-// ─── Tool-augmented LLM call (direct Anthropic SDK — bypasses litellm) ────────
-
-async function callSphereWithTools(
-  sphereId: SphereAgentId,
-  systemPrompt: string,
-  userMessage: string,
-  tools: SphereTool[],
-  briefId: string,
-): Promise<{ content: string; toolsExecuted: string[] }> {
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) return { content: '', toolsExecuted: [] };
-
-  const { default: Anthropic } = await import('@anthropic-ai/sdk');
-  const client = new Anthropic({ apiKey });
-
-  const response = await client.messages.create({
-    model: 'claude-haiku-4-5-20251001',
-    max_tokens: 800,
-    system: systemPrompt,
-    tools,
-    messages: [{ role: 'user', content: userMessage }],
-  });
-
-  const toolsExecuted: string[] = [];
-  let textContent = '';
-
-  for (const block of response.content) {
-    if (block.type === 'text') {
-      textContent += block.text;
-    } else if (block.type === 'tool_use') {
-      const result = await executeSphereTool(sphereId, block.name, block.input as Record<string, unknown>, briefId);
-      toolsExecuted.push(`${block.name}(${JSON.stringify(block.input)}) → ${result}`);
-    }
-  }
-
-  return { content: textContent, toolsExecuted };
-}
-
 // ─── Stage 1: Position ────────────────────────────────────────────────────────
 
 export async function runPositionStage(
@@ -420,25 +287,10 @@ export async function runPositionStage(
 
     const systemPrompt = buildPositionPrompt(role, brief, expertise);
     const userMsg = buildBriefUserMessage(brief);
-    const sphereTools = SPHERE_TOOLS[sphereId];
-
+    // Advisory only. Every position uses the budgeted gateway.
     let positionText: string;
-    let result: LLMResult | null = null;
-
-    if (sphereTools && sphereTools.length > 0) {
-      // Tool-augmented call for action-capable spheres (CAZADORA, FORJADORA)
-      try {
-        const { content, toolsExecuted } = await callSphereWithTools(sphereId, systemPrompt, userMsg, sphereTools, brief.id);
-        positionText = content;
-        if (toolsExecuted.length > 0) {
-          console.info(`[council-engine] ${sphereId} executed tools: ${toolsExecuted.join('; ')}`);
-        }
-      } catch (err) {
-        console.error(`[council-engine] Stage 1 tool-call failed for ${sphereId}:`, err);
-        continue;
-      }
-    } else {
-      try {
+    let result: LLMResult;
+    try {
         result = await callLLM(
           [
             { role: 'system', content: systemPrompt },
@@ -451,25 +303,18 @@ export async function runPositionStage(
             sphereId,
           },
         );
+        if (result.provider === 'stub' || !result.content.trim()) continue;
         positionText = result.content;
       } catch (err) {
         console.error(`[council-engine] Stage 1 failed for ${sphereId}:`, err);
         continue;
       }
-    }
-
-    if (result) tracker.record(result);
+    tracker.record(result);
     const position = parsePositionResponse(sphereId, role, positionText);
     positions.push(position);
 
     onProgress?.(sphereId, position);
 
-    // Save insight to expertise memory
-    await saveSphereExpertise(
-      sphereId,
-      brief.id,
-      `${new Date().toISOString()} | Brief: ${brief.situation.slice(0, 100)} | Stance: ${position.stance.slice(0, 200)}`,
-    );
   }
 
   return positions;
@@ -524,6 +369,7 @@ export async function runReviewStage(
       continue;
     }
 
+    if (result.provider === 'stub' || !result.content.trim()) continue;
     tracker.record(result);
     const review = parseReviewResponse(sphereId, result.content, positions, anonymousMap);
     reviews.push(review);
@@ -568,6 +414,7 @@ export async function runSynthesisStage(
           sphereId: 'synthia',
         },
       );
+      if (result.provider === 'stub') throw new Error('No live synthesis');
       memoText = result.content;
       tracker.record(result);
     } catch (err) {
@@ -576,6 +423,7 @@ export async function runSynthesisStage(
     }
   }
 
+  if (!result || result.provider === 'stub') throw new Error('No live synthesis');
   const memo: CouncilMemo = parseMemoResponse(
     memoText,
     brief,
@@ -585,8 +433,7 @@ export async function runSynthesisStage(
     Date.now() - startMs + tracker.elapsedMs(),
   );
 
-  // Persist memo to Supabase
-  await persistMemo(memo);
+  // The orchestrator saves the validated result under the authenticated owner.
 
   return memo;
 }
@@ -1064,6 +911,7 @@ export async function runCouncilMeeting(
   );
 
   // ── 2. Stage 2 — Review ───────────────────────────────────────────────────
+  if (!positions.length) throw new Error('No live council positions');
   const reviews = await runReviewStage(
     enrichedBrief,
     positions,
@@ -1083,59 +931,8 @@ export async function runCouncilMeeting(
   );
   onEvent?.({ stage: 'synthesis', sphereId: 'synthia', data: memo });
 
-  // ── 4. Dispatch next actions → Agent Zero (fire-and-forget) ──────────────
-  if (memo.nextActions.length > 0) {
-    void dispatchNextActionsToAgentZero(memo).catch(err => {
-      console.error('[runCouncilMeeting] Agent Zero dispatch error:', err);
-    });
-    onEvent?.({ stage: 'dispatch', data: { actions: memo.nextActions.length } });
-  }
-
+  // Council meetings are advisory. Execution requires a separately approved job.
   return memo;
-}
-
-/**
- * Fire next actions from the council Memo to Agent Zero.
- * One task per action, tied back to the brief via brief_id.
- * Non-blocking — results are reported asynchronously via /api/council/orchestrator/agent-result.
- */
-async function dispatchNextActionsToAgentZero(memo: CouncilMemo): Promise<void> {
-  let bridgeModule: typeof import('./agent-zero-bridge');
-  try {
-    bridgeModule = await import('./agent-zero-bridge');
-  } catch {
-    console.warn('[runCouncilMeeting] agent-zero-bridge not available — skipping dispatch');
-    return;
-  }
-
-  const { agentZeroHealthCheck, agentZeroDispatch, reportToSynthia } = bridgeModule;
-
-  const health = await agentZeroHealthCheck();
-  if (!health.ok) {
-    console.warn('[runCouncilMeeting] Agent Zero is offline — skipping dispatch');
-    return;
-  }
-
-  for (const action of memo.nextActions) {
-    try {
-      const taskId = await agentZeroDispatch({
-        capability: 'shell',
-        instruction: action.action,
-        context: JSON.stringify({
-          meetingId: memo.meetingId,
-          briefId: memo.briefId,
-          owner: action.owner,
-          deadline: action.deadline,
-          recommendation: memo.recommendation,
-        }),
-        sphereId: action.owner,
-        priority: 'normal',
-      });
-      console.info(`[runCouncilMeeting] Dispatched to Agent Zero: ${taskId} → ${action.owner}: ${action.action}`);
-    } catch (err) {
-      console.error(`[runCouncilMeeting] Failed to dispatch action "${action.action}" to Agent Zero:`, err);
-    }
-  }
 }
 
 // ─── LLM message type re-export for convenience ───────────────────────────────

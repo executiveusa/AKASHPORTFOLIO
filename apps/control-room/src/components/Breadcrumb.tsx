@@ -12,7 +12,7 @@ const PAGE_BREADCRUMBS: Record<string, BreadcrumbItem[]> = {
   '/': [{ label: 'Home', href: '/' }],
   '/landing': [{ label: 'Home', href: '/' }, { label: 'Landing', href: '/landing' }],
   '/dashboard': [{ label: 'Home', href: '/' }, { label: 'Dashboard', href: '/dashboard' }],
-  '/spheres': [{ label: 'Home', href: '/' }, { label: 'Spheres', href: '/spheres' }],
+  '/spheres': [{ label: 'SYNTHIA', href: '/' }, { label: 'Observatorio', href: '/spheres' }],
   '/skills': [{ label: 'Home', href: '/' }, { label: 'Skills', href: '/skills' }],
   '/blog': [{ label: 'Home', href: '/' }, { label: 'Blog', href: '/blog' }],
   '/newspaper': [{ label: 'Home', href: '/' }, { label: 'El Panorama', href: '/newspaper' }],

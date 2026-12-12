@@ -10,16 +10,11 @@
  *   4. POST /api/council/orchestrator (initiatedBy: 'bienvenida', lang) → bus.connect(meetingId, { token })
  *   5. sphere.signal events: speaking/transcript/energy read from bus (SphereRing2D driven by field.spheres)
  *      → TourOverlay step 1 anchors to ring when bus.connection === 'live'
- *   6. meeting.end → show memo (decisions[] from bus transcript)
+ *   6. Saved memo → show decisions
  *      → TourOverlay step 2 anchors to memo
  *   7. "Entrar al observatorio" → markFirstRunSeen() → /spheres?tour=1
  *
- * Watchdog: 20 s timer reset on every bus transcript change / field tick;
- *   on expiry → disconnect + static memo. Hard 90 s cap.
- *
- * Degradation: on any orchestrator error, show a self-identifying static memo
- * (dashed border, muted, labelled "Sin consejo en vivo — memo de ejemplo").
- *
+ * The signed-in owner reads the saved decision independently of audio and SSE.
  * Mobile: ring ≤ 60vw; input full width; no overflow.
  *
  * AudioContext: created/resumed only on first user gesture (focus or keydown on
@@ -27,6 +22,7 @@
  * Council turns route through the bus (MediaSource TTFA applies).
  */
 
+import { useMemoResult } from '@/lib/council/use-memo';
 import { useEffect, useRef, useState, useCallback } from 'react';
 import type { KeyboardEvent } from 'react';
 import { useRouter } from 'next/navigation';
@@ -70,33 +66,10 @@ const VOICE_UNAVAILABLE = {
   en: 'Voice unavailable',
 };
 
-const STATIC_MEMO_LABEL = {
-  es: 'Sin consejo en vivo — memo de ejemplo',
-  en: 'No live council — sample memo',
+const unavailableText = {
+  es: 'No pudimos confirmar el resultado. Abre el observatorio para consultar la última reunión.',
+  en: 'We could not confirm a result. Open the observatory to check the latest meeting.',
 };
-
-// ---------------------------------------------------------------------------
-// Static fallback memo builder
-// ---------------------------------------------------------------------------
-
-function buildStaticMemo(userText: string, lang: 'es' | 'en'): string[] {
-  if (lang === 'en') {
-    return [
-      `Your business: ${userText.slice(0, 80)}.`,
-      'Recommended first action: define your ideal client profile.',
-      'Next step: schedule a strategy council session with ALEX and CAZADORA.',
-    ];
-  }
-  return [
-    `Tu negocio: ${userText.slice(0, 80)}.`,
-    'Primera acción recomendada: define el perfil de tu cliente ideal.',
-    'Siguiente paso: convoca un consejo de estrategia con ALEX y CAZADORA.',
-  ];
-}
-
-// ---------------------------------------------------------------------------
-// Audio context helper — call only inside user gesture handler
-// ---------------------------------------------------------------------------
 
 async function playWithContext(
   ctx: AudioContext,
@@ -180,10 +153,8 @@ export default function BienvenidaPage() {
   const [phase, setPhase] = useState<'idle' | 'greeting' | 'running' | 'done'>('idle');
   const [memo, setMemo]   = useState<string[]>([]);
   const [memoIsStatic, setMemoIsStatic] = useState(false);
-  const briefTextRef = useRef('');
-  const meetingIdRef = useRef<string | null>(null);
-  // Ref-tracked phase for use inside timeout callbacks (avoids stale closure)
-  const phaseRef = useRef<'idle' | 'greeting' | 'running' | 'done'>('idle');
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const {result, unavailable} = useMemoResult(activeId);
 
   // Tour step — only first 2 bienvenida steps
   const [tourStep, setTourStep] = useState(0);
@@ -245,7 +216,7 @@ export default function BienvenidaPage() {
     const t = setTimeout(async () => {
       const greeting = GREETING[lang as 'es' | 'en'] ?? GREETING.es;
       setGreetingText(greeting);
-      setPhase('greeting');
+      setPhase(current => current === 'idle' ? 'greeting' : current);
 
       try {
         const res = await fetch('/api/spheres/voice', {
@@ -278,109 +249,19 @@ export default function BienvenidaPage() {
   }, [busConnection, phase, tourStep]);
 
   // ---------------------------------------------------------------------------
-  // Watch bus for meeting.end (connection transitions to idle after meeting)
-  // Phase transitions to done once meeting ends and we have decisions from transcript
-  // ---------------------------------------------------------------------------
-  const meetingEndHandledRef = useRef(false);
-
   useEffect(() => {
-    if (
-      phase === 'running' &&
-      busConnection === 'idle' &&
-      !meetingEndHandledRef.current
-    ) {
-      meetingEndHandledRef.current = true;
-      // Collect decisions from bus transcript
-      const decisions = busTranscript
-        .filter(e => e.kind === 'ASSERT' && e.text)
-        .map(e => e.text as string)
-        .slice(-3);
-      if (decisions.length > 0) {
-        setMemo(decisions);
-        setMemoIsStatic(false);
-      } else {
-        setMemo(buildStaticMemo(briefTextRef.current, lang as 'es' | 'en'));
-        setMemoIsStatic(true);
-      }
-      setPhase('done');
-      setTourStep(2);
-    }
-  }, [busConnection, phase, busTranscript, lang]);
+    if (!activeId || phase !== 'running') return;
+    if (!unavailable && (!result || result.status === 'running')) return;
+    const ready = result?.status === 'ready' && result.decisions.length > 0;
+    setMemo(ready ? result.decisions : [unavailableText[lang]]);
+    setMemoIsStatic(!ready);
+    setPhase('done');
+    setTourStep(2);
+    busDisconnect();
+  }, [result, activeId, unavailable, phase, lang, busDisconnect]);
 
-  // Keep phaseRef current so timeout callbacks can read latest phase
-  useEffect(() => { phaseRef.current = phase; }, [phase]);
+  useEffect(() => () => busDisconnect(), [busDisconnect]);
 
-  // ---------------------------------------------------------------------------
-  // Watchdog: 20 s timer reset on every transcript change / field tick.
-  // On expiry: disconnect + static memo. Hard 90 s cap.
-  // ---------------------------------------------------------------------------
-  const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const hardCapRef  = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const armWatchdog = useCallback(() => {
-    if (watchdogRef.current) clearTimeout(watchdogRef.current);
-    watchdogRef.current = setTimeout(() => {
-      // Use ref to avoid stale closure over phase
-      if (phaseRef.current === 'running') {
-        busDisconnect();
-        setMemo(buildStaticMemo(briefTextRef.current, lang as 'es' | 'en'));
-        setMemoIsStatic(true);
-        // Attempt to fetch real council result
-        const mid = meetingIdRef.current;
-        if (mid) {
-          fetch(`/api/council?id=${mid}`)
-            .then(r => r.ok ? r.json() : null)
-            .then((d: { meeting?: { status?: string; decisions?: string[] } } | null) => {
-              if ((d?.meeting?.decisions && d.meeting.decisions.length > 0) || d?.meeting?.status === 'done') {
-                setMemoIsStatic(false);
-                const decisions = d?.meeting?.decisions ?? [];
-                if (decisions.length > 0) {
-                  setMemo(decisions);
-                }
-              }
-            })
-            .catch(() => {}); // silent — static memo is the fallback
-        }
-        setPhase('done');
-        setTourStep(2);
-      }
-    }, 20_000);
-  }, [busDisconnect, lang]);
-
-  // Reset watchdog whenever transcript or field ticks
-  useEffect(() => {
-    if (phase === 'running') armWatchdog();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [busTranscript.length, busField, phase]);
-
-  // Hard 90 s cap — set once when phase becomes 'running'
-  useEffect(() => {
-    if (phase !== 'running') return;
-    hardCapRef.current = setTimeout(() => {
-      if (phaseRef.current === 'running') {
-        busDisconnect();
-        setMemo(buildStaticMemo(briefTextRef.current, lang as 'es' | 'en'));
-        setMemoIsStatic(true);
-        setPhase('done');
-        setTourStep(2);
-      }
-    }, 90_000);
-    return () => {
-      if (hardCapRef.current) clearTimeout(hardCapRef.current);
-    };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase]);
-
-  // Cleanup timers + bus on unmount
-  useEffect(() => {
-    return () => {
-      if (watchdogRef.current) clearTimeout(watchdogRef.current);
-      if (hardCapRef.current) clearTimeout(hardCapRef.current);
-      busDisconnect();
-    };
-  }, [busDisconnect]);
-
-  // ---------------------------------------------------------------------------
   // Submit handler — POST to orchestrator, then connect bus
   // ---------------------------------------------------------------------------
 
@@ -388,10 +269,10 @@ export default function BienvenidaPage() {
     const text = brief.trim();
     if (!text || phase === 'running') return;
 
-    briefTextRef.current = text;
+    setActiveId(null);
     setPhase('running');
     setVoiceFailed(false);
-    meetingEndHandledRef.current = false;
+
 
     try {
       const res = await fetch('/api/council/orchestrator', {
@@ -405,6 +286,7 @@ export default function BienvenidaPage() {
         }),
       });
 
+      if (res.status === 401) { router.replace('/auth/signin?callbackUrl=/bienvenida'); return; }
       if (!res.ok) throw new Error(`status ${res.status}`);
 
       const data = (await res.json()) as {
@@ -420,17 +302,14 @@ export default function BienvenidaPage() {
 
       // Connect bus — routes council turns through MediaSource for TTFA
       busConnect(meetingId, { token: sseToken });
-      meetingIdRef.current = meetingId;
-      // Arm initial watchdog
-      armWatchdog();
-
+      setActiveId(meetingId);
     } catch {
-      setMemo(buildStaticMemo(text, lang as 'es' | 'en'));
+      setMemo([unavailableText[lang]]);
       setMemoIsStatic(true);
       setPhase('done');
       setTourStep(2);
     }
-  }, [brief, lang, phase, busConnect, armWatchdog]);
+  }, [brief, lang, phase, busConnect, router]);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     void handleGesture();
@@ -630,15 +509,8 @@ export default function BienvenidaPage() {
                 letterSpacing: '0.06em',
                 textTransform: 'uppercase',
               }}
-              aria-label={meetingIdRef.current
-                ? 'Consejo en proceso — resultado aproximado'
-                : 'Sin consejo en vivo — demo'
-              }
             >
-              {meetingIdRef.current
-                ? 'Consejo en proceso — resultado aproximado'
-                : 'Sin consejo en vivo — demo'
-              }
+              {lang === 'es' ? 'Sin resultado confirmado' : 'Result unavailable'}
             </div>
           )}
 

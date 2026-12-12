@@ -1,3 +1,4 @@
+import { requireAdmin, toErrorResponse } from '@/lib/auth/guards';
 /**
  * GET  /api/workers/jobs        — List all jobs
  * POST /api/workers/jobs        — Create a new job
@@ -16,6 +17,7 @@ function getSupabase() {
 }
 
 export async function GET(req: NextRequest) {
+  try { await requireAdmin(); } catch (e) { return toErrorResponse(e); }
   try {
     const { searchParams } = new URL(req.url);
     const status = searchParams.get("status");
@@ -41,6 +43,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  try { await requireAdmin(); } catch (e) { return toErrorResponse(e); }
   try {
     const body = await req.json() as {
       title: string;

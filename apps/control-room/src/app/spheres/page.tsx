@@ -19,8 +19,10 @@
  * SpheresTour skips that step when the anchor element is not in the DOM.
  */
 
+import { useMemoResult } from '@/lib/council/use-memo';
 import { Suspense, useState } from 'react';
-import { SphereField } from '@/components/SphereField';
+import dynamic from 'next/dynamic';
+const SphereField = dynamic(() => import('@/components/SphereField').then(mod => mod.SphereField), {ssr:false});
 import { LangToggle } from '@/components/LangToggle';
 import { SpheresTour } from '@/components/tour/SpheresTour';
 import { useCouncilLang } from '@/lib/council/selectors';
@@ -51,8 +53,22 @@ export default function SpheresPage() {
   const [lang]                    = useCouncilLang();
   const t = copy[lang as 'es' | 'en'] ?? copy.es;
 
+  const {result, unavailable, review} = useMemoResult(meetingId ?? 'latest');
+  const [saving,setSaving] = useState(false);
+  const pending = !!result?.approvalRequired && !result.review;
+  const busy = saving || pending || isLaunching || (!unavailable && (result?.status === 'running' || (!!meetingId && !result)));
+  const es = lang === 'es';
+  async function record(decision:'approved' | 'rejected') {
+    if (!result || saving) return;
+    setSaving(true);
+    setError(null);
+    try { await review(result.meetingId,decision); }
+    catch { setError(es ? 'No se pudo guardar. Recarga la página.' : 'Could not save. Reload this page.'); }
+    finally { setSaving(false); }
+  }
+
   const launchMeeting = async () => {
-    if (!topic.trim()) return;
+    if (busy || !topic.trim()) return;
     setIsLaunching(true);
     setError(null);
     try {
@@ -61,7 +77,9 @@ export default function SpheresPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ topic: topic.trim(), lang }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (res.status === 401) { location.assign('/auth/signin?callbackUrl=/spheres'); return; }
+      if (res.status === 403) throw new Error(es ? 'Se requiere permiso de administración.' : 'Admin access required.');
+      if (!res.ok) throw new Error(t.meetingError);
       const data = (await res.json()) as { meetingId?: string };
       if (data.meetingId) setMeetingId(data.meetingId);
     } catch (err) {
@@ -73,7 +91,7 @@ export default function SpheresPage() {
 
   return (
     <main
-      className="flex flex-col h-screen overflow-hidden"
+      className="flex flex-col min-h-[calc(100dvh-54px)]"
       style={{ background: '#07080c', color: '#fff' }}
     >
       {/* Top bar — LangToggle top-right, topic input + start button */}
@@ -81,7 +99,7 @@ export default function SpheresPage() {
         style={{
           display: 'flex',
           alignItems: 'center',
-          gap: 12,
+          gap: 10, flexWrap: 'wrap',
           padding: '10px 16px',
           borderBottom: '1px solid rgba(255,255,255,0.06)',
           background: 'rgba(7,8,12,0.9)',
@@ -89,7 +107,7 @@ export default function SpheresPage() {
           zIndex: 20,
         }}
       >
-        <span
+        <span className="hidden sm:inline"
           style={{
             fontFamily: 'var(--font-plex-mono), ui-monospace, monospace',
             fontSize: 11,
@@ -104,6 +122,8 @@ export default function SpheresPage() {
 
         {/* Topic input */}
         <input
+          aria-label={t.topicPlaceholder}
+          maxLength={4000}
           type="text"
           value={topic}
           onChange={(e) => setTopic(e.target.value)}
@@ -126,7 +146,7 @@ export default function SpheresPage() {
         <button
           data-tour="iniciar-consejo"
           onClick={() => { unlockAudio(); launchMeeting(); }}
-          disabled={isLaunching || !topic.trim()}
+          disabled={busy || !topic.trim()}
           style={{
             padding: '6px 14px',
             background: 'transparent',
@@ -137,9 +157,9 @@ export default function SpheresPage() {
             fontSize: 11,
             letterSpacing: '0.1em',
             textTransform: 'uppercase',
-            cursor: isLaunching || !topic.trim() ? 'not-allowed' : 'pointer',
+            cursor: busy || !topic.trim() ? 'not-allowed' : 'pointer',
             flexShrink: 0,
-            opacity: isLaunching || !topic.trim() ? 0.4 : 1,
+            opacity: busy || !topic.trim() ? 0.4 : 1,
           }}
         >
           {isLaunching ? t.launching : t.launch}
@@ -164,9 +184,31 @@ export default function SpheresPage() {
         </p>
       )}
 
+      {(result || unavailable) && (
+        <section aria-live="polite" className="px-4 py-3 max-h-[36dvh] overflow-auto text-sm border-b border-white/15">
+          {unavailable ? (es ? 'No se pudo recuperar la reunión. Recarga para volver a intentar.' : 'Could not read meeting. Reload to retry.') :
+            result && <>
+              <h2 className="font-medium break-words">{result.topic}</h2>
+              {result.status === 'running' && <p>{es ? 'El consejo está deliberando…' : 'Council in progress…'}</p>}
+              {result.status === 'failed' && <p>{es ? 'La reunión terminó sin una decisión válida.' : 'Meeting ended without a valid decision.'}</p>}
+              {result.status === 'ready' && <>
+                <p className="text-amber-300">{result.review
+                  ? (result.review === 'approved' ? (es ? 'Aprobada · Sin ejecutar' : 'Approved · No action taken') : (es ? 'Rechazada' : 'Rejected'))
+                  : pending
+                  ? (es ? 'Requiere aprobación · Sin ejecutar' : 'Approval required · No action taken')
+                  : (es ? 'Recomendación guardada · Sin ejecutar' : 'Saved recommendation · No action taken')}</p>
+                <ul className="list-disc pl-5 break-words">{result.decisions.map((line, i) => <li key={i}>{line}</li>)}</ul>
+                {pending && <div className="flex gap-3 pt-3" data-tour="aprobaciones">
+                  <button disabled={saving} onClick={() => record('approved')} className="border px-3 py-2 rounded">{es ? 'Aprobar propuesta' : 'Approve proposal'}</button>
+                  <button disabled={saving} onClick={() => record('rejected')} className="border px-3 py-2 rounded">{es ? 'Rechazar' : 'Reject'}</button>
+                </div>}
+              </>}
+            </>}
+        </section>
+      )}
       {/* Full-screen field */}
-      <div className="flex-1 relative">
-        <SphereField meetingId={meetingId ?? undefined} className="absolute inset-0" />
+      <div className="flex-1 relative min-h-[440px]">
+        <SphereField saved={{pending, coherence: result?.coherence ?? null}} meetingId={!unavailable && result?.status === 'running' ? result.meetingId : undefined} className="absolute inset-0" />
       </div>
 
       {/* Tour overlay (shown when ?tour=1) */}

@@ -1,3 +1,4 @@
+import { createCouncilRecord } from '@/lib/council/create-record';
 import { NextRequest, NextResponse } from 'next/server';
 
 /**
@@ -82,7 +83,7 @@ export async function POST(req: NextRequest) {
   // Verify this is coming from our scheduler (basic shared secret)
   const authHeader = req.headers.get('authorization');
   const cronSecret = process.env.CRON_SECRET;
-  if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
+  if (!cronSecret || authHeader !== `Bearer ${cronSecret}`) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
@@ -101,21 +102,12 @@ export async function POST(req: NextRequest) {
     scheduledBy: 'cron',
   };
 
-  // Persist via council POST route internally
-  try {
-    const baseUrl = process.env.NEXT_PUBLIC_APP_URL ?? 'http://localhost:3000';
-    await fetch(`${baseUrl}/api/council`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        topic: meeting.topic,
-        participants: COUNCIL_MEMBERS.map((m) => m.id),
-        context: { type, agenda, scheduledBy: 'cron' },
-      }),
-    });
-  } catch {
-    // Non-critical — meeting record is returned regardless
-  }
+  const stored = await createCouncilRecord({
+    topic: meeting.topic,
+    participants: COUNCIL_MEMBERS.map(m => m.id),
+    context: {type, agenda, scheduledBy:'cron'},
+  });
+  if (!stored.ok) return stored;
 
   // Notify ALEX™ via agent-mail
   try {

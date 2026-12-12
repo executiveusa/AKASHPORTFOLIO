@@ -80,6 +80,7 @@ interface SphereUniformSet {
 }
 
 export interface SphereFieldProps {
+  saved?: {pending:boolean; coherence:number|null};
   meetingId?: string;
   /** Market readout value. If omitted, the mercado cell is hidden entirely. */
   market?: string;
@@ -92,14 +93,17 @@ export interface SphereFieldProps {
 // Market cell hidden when market is undefined.
 // ---------------------------------------------------------------------------
 function CouncilHUD({
+  saved,
   market,
   activeSphere,
 }: {
   market?: string;
+  saved?: SphereFieldProps['saved'];
   activeSphere: SphereAgentId | null;
 }) {
   const [lang]          = useCouncilLang();
-  const approvalPending = useCouncilBus((s) => s.approvalPending);
+  const liveApproval = useCouncilBus((s) => s.approvalPending);
+  const approvalPending = saved?.pending ?? liveApproval;
   const groupCoherence  = useCouncilBus((s) =>
     Math.round((s.field?.groupCoherence ?? 0) * 100),
   );
@@ -165,7 +169,7 @@ function CouncilHUD({
       </div>
       <div style={cell}>
         <span style={label}>{L.coherencia}</span>
-        <span style={val}>{groupCoherence}%</span>
+        <span style={val}>{saved?.coherence != null ? Math.round(saved.coherence * 100) : groupCoherence}%</span>
       </div>
       {/* data-tour moves to ApprovalCard when a card is visible */}
       <div
@@ -300,12 +304,14 @@ function CouncilTranscript({ lang }: { lang: string }) {
 // 2D reduced-motion fallback
 // ---------------------------------------------------------------------------
 function ReducedMotionView({
+  saved,
   market,
   className,
   lang,
 }: {
   market?: string;
   className: string;
+  saved?: SphereFieldProps['saved'];
   lang: string;
 }) {
   const field    = useCouncilBus((s) => s.field);
@@ -321,14 +327,15 @@ function ReducedMotionView({
   return (
     <div
       className={`relative w-full h-full flex flex-col items-center justify-center gap-4 ${className}`}
-      style={{ background: '#07080c', minHeight: 500 }}
+      style={{ background: '#07080c', minHeight: 340 }}
     >
-      <CouncilHUD market={market} activeSphere={null} />
+      <CouncilHUD saved={saved} market={market} activeSphere={null} />
       <SphereRing2D
         speaking={speaking}
         energy={energy}
         coherence={field?.groupCoherence ?? 0}
         size={320}
+        labelled
         reducedMotion
       />
       <CouncilTranscript lang={lang} />
@@ -339,7 +346,7 @@ function ReducedMotionView({
 // ---------------------------------------------------------------------------
 // SphereField — main WebGL component
 // ---------------------------------------------------------------------------
-export function SphereField({ meetingId, market, className = '' }: SphereFieldProps) {
+export function SphereField({ saved, meetingId, market, className = '' }: SphereFieldProps) {
   const mountRef       = useRef<HTMLDivElement>(null);
   const uniformsRef    = useRef<SphereUniformSet[]>([]);
   const bloomRef       = useRef<UnrealBloomPass | null>(null);
@@ -349,7 +356,7 @@ export function SphereField({ meetingId, market, className = '' }: SphereFieldPr
   const sphereMeshesRef = useRef<THREE.Mesh[]>([]);
   const connectedRef   = useRef(false);
 
-  const [reducedMotion, setReducedMotion] = useState(false);
+  const [reducedMotion, setReducedMotion] = useState(true);
   const [activeSphere, setActiveSphere]   = useState<SphereAgentId | null>(null);
   const setActiveSphereRef = useRef(setActiveSphere);
   setActiveSphereRef.current = setActiveSphere;
@@ -359,14 +366,10 @@ export function SphereField({ meetingId, market, className = '' }: SphereFieldPr
   // Detect reduced-motion or low memory
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const mq  = window.matchMedia('(prefers-reduced-motion: reduce)');
-    type NavExt = Navigator & { deviceMemory?: number };
-    const dm  = (navigator as NavExt).deviceMemory;
-    if (mq.matches || (dm !== undefined && dm < 4)) {
-      setReducedMotion(true);
-      return;
-    }
-    const handler = (e: MediaQueryListEvent) => { if (e.matches) setReducedMotion(true); };
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce), (max-width: 640px)');
+    const dm = (navigator as Navigator & {deviceMemory?:number}).deviceMemory;
+    const handler = () => setReducedMotion(mq.matches || (dm !== undefined && dm < 4));
+    handler();
     mq.addEventListener('change', handler);
     return () => mq.removeEventListener('change', handler);
   }, []);
@@ -661,16 +664,16 @@ export function SphereField({ meetingId, market, className = '' }: SphereFieldPr
   }, [reducedMotion]);
 
   if (reducedMotion) {
-    return <ReducedMotionView market={market} className={className} lang={lang} />;
+    return <ReducedMotionView saved={saved} market={market} className={className} lang={lang} />;
   }
 
   return (
     <div
       className={`relative w-full h-full ${className}`}
-      style={{ minHeight: 500, background: '#07080c' }}
+      style={{ minHeight: 340, background: '#07080c' }}
     >
-      <CouncilHUD market={market} activeSphere={activeSphere} />
-      <ApprovalCard />
+      <CouncilHUD saved={saved} market={market} activeSphere={activeSphere} />
+      {!saved && <ApprovalCard />}
       <div ref={mountRef} className="absolute inset-0" style={{ top: 36 }} />
       <CouncilTranscript lang={lang} />
 

@@ -87,6 +87,7 @@ interface BusState {
 
 const voiceQueue: QueuedClip[] = [];
 let es: EventSource | null = null;
+let generation = 0;
 let rafHandle = 0;
 let audioCtx: AudioContext | null = null;
 let playing = false;
@@ -191,6 +192,7 @@ export const useCouncilBus = create<BusState>((set, get) => {
     },
 
     disconnect: () => {
+      generation++;
       es?.close();
       es = null;
       cancelAnimationFrame(rafHandle);
@@ -215,7 +217,9 @@ export const useCouncilBus = create<BusState>((set, get) => {
     connect: async (meetingId, opts) => {
       get().disconnect();
 
+      const current = generation;
       const phy = await getPhysics();
+      if (current !== generation) return;
       const field = phy.createCouncilField(meetingId);
       set({ meetingId, field, connection: 'live', transcript: [], approvalPending: null, metrics: {} });
 
@@ -270,7 +274,8 @@ export const useCouncilBus = create<BusState>((set, get) => {
             if (!phy3) break;
             set({ field: phy3.applyEventToField(st.field, ev as CouncilEvent) });
             if (ev.type === 'meeting.end') {
-              setTimeout(() => get().disconnect(), 4000);
+              es?.close();
+              setTimeout(() => { if (current === generation) get().disconnect(); }, 4000);
             }
             break;
           }

@@ -1,3 +1,4 @@
+import { createCouncilRecord } from '@/lib/council/create-record';
 import { NextRequest, NextResponse } from 'next/server';
 import { requireWebhookSignature, toErrorResponse } from '@/lib/auth/guards';
 
@@ -81,15 +82,9 @@ async function handleWhatsAppMessage(data: any) {
 
     // Trigger council meeting if message mentions discussion
     if (text.toLowerCase().includes('consejo') || text.toLowerCase().includes('council')) {
-      // POST to /api/council to start a meeting
-      const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3001';
-      const response = await fetch(`${appUrl}/api/council`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          topic: text,
-          context: { source: 'whatsapp', from },
-        }),
+      const response = await createCouncilRecord({
+        topic: text,
+        context: { source: 'whatsapp', from },
       });
 
       if (response.ok) {
@@ -117,14 +112,9 @@ async function handleTikTokComment(data: any) {
 
     // Optionally trigger council if comment is a question
     if (text.includes('?')) {
-      const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3001';
-      const response = await fetch(`${appUrl}/api/council`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          topic: text,
-          context: { source: 'tiktok', videoId, authorId },
-        }),
+      const response = await createCouncilRecord({
+        topic: text,
+        context: { source: 'tiktok', videoId, authorId },
       });
 
       if (response.ok) {

@@ -126,12 +126,7 @@ async function handleToolCall(call: VapiToolCall): Promise<{ toolCallId: string;
       }
 
       case 'get_analytics': {
-        const { metric = 'overview', period = 'today' } = safeParams as { metric?: string; period?: string };
-        // Return stub analytics — wire to real dashboard-data.ts as needed
-        return {
-          toolCallId,
-          result: `Métricas de ${metric} para ${period}: datos en procesamiento. Revisa el dashboard para detalles completos.`,
-        };
+        return { toolCallId, result: 'Analítica no disponible. No se consultaron métricas.' };
       }
 
       default:
