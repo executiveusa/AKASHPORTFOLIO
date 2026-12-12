@@ -1,3 +1,4 @@
+import { createCouncilRecord } from '@/lib/council/create-record';
 import { requireAdmin, toErrorResponse } from '@/lib/auth/guards';
 /**
  * LLM Council API — KUPURI MEDIA™
@@ -10,64 +11,14 @@ import { supabaseClient } from '@/lib/supabase-client';
 
 export const runtime = 'nodejs';
 
-interface CouncilMeeting {
-  id: string;
-  topic: string;
-  status: 'pending' | 'live' | 'completed';
-  participants: string[];
-  decisions: string[];
-  createdAt: string;
-  updatedAt: string;
-}
-
 // POST: Initiate a new council meeting
 export async function POST(req: NextRequest) {
   try { await requireAdmin(); } catch (e) { return toErrorResponse(e); }
   try {
     const body = await req.json();
-    const { topic, participants, context } = body;
-
-    if (!topic) {
-      return NextResponse.json({ error: 'topic required' }, { status: 400 });
-    }
-
-    const meeting: CouncilMeeting = {
-      id: `council-${Date.now()}`,
-      topic,
-      status: 'live',
-      participants: participants || [
-        'advisor-economic',
-        'advisor-cultural',
-        'advisor-tech',
-        'advisor-social',
-        'ivette-primary',
-      ],
-      decisions: [],
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-
-    try {
-      const { error } = await supabaseClient
-        .from('agent_meetings')
-        .insert([{
-          meeting_id: meeting.id,
-          topic: meeting.topic,
-          status: meeting.status,
-          participants: meeting.participants,
-          metadata: { context },
-          created_at: meeting.createdAt,
-        }]);
-
-      if (error) console.error('Supabase insert error:', error);
-    } catch (err) {
-      console.warn('Supabase unavailable, using memory storage:', err);
-    }
-
-    return NextResponse.json(meeting, { status: 201 });
-  } catch (error) {
-    console.error('Council POST error:', error);
-    return NextResponse.json({ error: 'Failed to create meeting' }, { status: 500 });
+    return await createCouncilRecord(body);
+  } catch {
+    return NextResponse.json({error:'Invalid request'}, {status:400});
   }
 }
 
